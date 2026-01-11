@@ -7,7 +7,7 @@ from pathlib import Path
 # --- CONFIGURAÇÃO ---
 GABARITO_PATH = "pdfs/GABARITO_UNIVESP.pdf"
 CADERNO_PATH = "pdfs/CADERNO_UNIVESP.pdf"
-OUTPUT_FILE = "questions_data_python_2021_2_comp.json"
+OUTPUT_FILE = "jsons/questions_data_python_2018_2.json"
 
 def extract_answers(pdf_path: str) -> dict:
     """
@@ -30,104 +30,109 @@ def extract_answers(pdf_path: str) -> dict:
     return answer_map
 
 def extract_questions_with_images(pdf_path: str, answers: dict) -> list:
-    """
-    Percorre o PDF, identifica as questões visualmente, tira print e salva.
-    """
-    print(f"📸 Processando Caderno de Questões (Modo Visual): {pdf_path}")
+    print(f"📸 Processando Caderno (Modo Visual Otimizado): {pdf_path}")
     doc = fitz.open(pdf_path)
     questions_data = []
 
-    # Regex para encontrar o cabeçalho da questão no texto (ex: "QUESTÃO 01")
-    question_regex = re.compile(r"QUESTÃO\s+(\d{1,3})")
+    # Regex para capturar cabeçalhos (ex: "QUESTÃO 01")
+    question_regex = re.compile(r"QUESTÃO\s+(\d{1,3})", re.IGNORECASE)
 
     for page_num, page in enumerate(doc):
-        # 1. Localizar onde estão as "QUESTÃO XX" na página
-        # get_text("words") retorna lista de [x0, y0, x1, y1, "texto", block_no, line_no, word_no]
-        words = page.get_text("words")
+        # 1. Analisar a estrutura da página em BLOCOS (mais seguro que palavras soltas)
+        blocks = page.get_text("blocks") # Retorna (x0, y0, x1, y1, "texto", block_no, block_type)
+        page_width = page.rect.width
+        page_height = page.rect.height
         
         found_headers = []
-        
-        for i in range(len(words) - 1):
-            curr_word = words[i][4]
-            next_word = words[i+1][4]
-            
-            # Verifica se formou "QUESTÃO" + "Número"
-            combined = f"{curr_word} {next_word}"
-            match = question_regex.match(combined.upper())
-            
+
+        # Varre os blocos procurando "QUESTÃO XX"
+        for b in blocks:
+            text = b[4].strip()
+            # Verifica se o bloco começa com "QUESTÃO" (evita pegar menções no meio do texto)
+            match = question_regex.search(text.upper())
             if match:
                 q_num = int(match.group(1))
-                # Guarda o número e a coordenada Y inicial (topo da palavra QUESTÃO)
-                # words[i][1] é o y0 (top)
                 found_headers.append({
                     "number": q_num,
-                    "rect": fitz.Rect(words[i][:4]), # O retângulo da palavra "QUESTÃO"
-                    "x": words[i][0],
-                    "y": words[i][1]
+                    "x": b[0], # X inicial do bloco
+                    "y": b[1], # Y inicial do bloco
+                    "x1": b[2], # X final
+                    "y1": b[3]  # Y final
                 })
 
-        # 2. Ordenar cabeçalhos pela posição visual
-        # A Vunesp usa 2 colunas. Ordenamos primeiro pela Coluna (X), depois pela Linha (Y)
-        # Se X < largura_pagina/2 está na esquerda.
-        page_width = page.rect.width
+        # 2. Ordenação Geográfica (Esquerda -> Direita, Cima -> Baixo)
+        # Define coluna esquerda se x < metade da página
         found_headers.sort(key=lambda q: (1 if q['x'] > page_width/2 else 0, q['y']))
 
-        # 3. Criar os recortes (Crops)
+        # 3. Criar os Recortes
         for i, q_header in enumerate(found_headers):
             q_num = q_header['number']
             
-            # Definir o TOPO do recorte (um pouco acima da palavra QUESTÃO)
-            y_top = max(0, q_header['y'] - 10)
-            
-            # Definir a LARGURA (Coluna esquerda ou direita)
+            # --- DEFINE O TOPO (Y_TOP) ---
+            # Sobe 5 pixels para dar respiro
+            y_top = max(0, q_header['y'] - 5)
+
+            # --- DEFINE A LARGURA (X0, X1) ---
             if q_header['x'] < page_width / 2:
                 # Coluna Esquerda
-                x0, x1 = 0, page_width / 2
+                x0 = 0
+                x1 = page_width / 2
+                is_left_col = True
             else:
                 # Coluna Direita
-                x0, x1 = page_width / 2, page_width
+                x0 = page_width / 2
+                x1 = page_width
+                is_left_col = False
 
-            # Definir a BASE (y_bottom) do recorte
-            # É o y_top da próxima questão nesta mesma coluna, ou o fim da página
-            y_bottom = page.rect.height - 50 # Margem padrão do rodapé
-            
-            # Procura se tem uma próxima questão NESTA página e NESTA coluna
+            # --- DEFINE A BASE (Y_BOTTOM) ---
+            # O padrão é ir até o fim da página (menos margem do rodapé)
+            y_bottom = page_height - 60 
+
+            # Tenta achar a PRÓXIMA questão que esteja na MESMA coluna
             for next_q in found_headers[i+1:]:
-                # Se a próxima questão estiver na mesma coluna (aproximadamente mesmo X)
-                if abs(next_q['x'] - q_header['x']) < 100: 
+                next_is_left = next_q['x'] < page_width / 2
+                
+                if next_is_left == is_left_col:
+                    # Achou a próxima questão na mesma coluna! O corte termina antes dela.
                     y_bottom = next_q['y'] - 10
                     break
             
-            # Criar o Retângulo de Recorte
-            clip_rect = fitz.Rect(x0, y_top, x1, y_bottom)
-            
-            # --- EXTRAÇÃO DE TEXTO (Para indexação/SEO) ---
-            text_content = page.get_text("text", clip=clip_rect)
-            # Limpeza básica do texto
-            text_content = text_content.replace('\n', ' ').strip().split('\t ')[1:][0]
-            
-            # Tenta separar enunciado das alternativas para o JSON
-            statement = text_content
-            alternatives = []
-            if "(A)" in text_content:
-                parts = text_content.split("(A)")
-                statement = parts[0].strip()
-         
-                regex = r'\(([A-E])\)\s*([\s\S]*?)(?=\s*\([A-E]\)|$)'
-                matches = re.findall(regex, text_content, re.IGNORECASE)
-                alternatives = {num: letter.upper() for num, letter in matches}
+            # 
 
-            # --- GERAÇÃO DA IMAGEM (SNAPSHOT) ---
-            # Zoom de 2x para alta qualidade (Retina)
-            matrix = fitz.Matrix(2, 2) 
-            pix = page.get_pixmap(matrix=matrix, clip=clip_rect)
+            # Segurança: Se o recorte ficou com altura negativa ou muito pequena, pula
+            if y_bottom <= y_top + 20:
+                y_bottom = y_top + 100 # Força um tamanho mínimo
+
+            clip_rect = fitz.Rect(x0, y_top, x1, y_bottom)
+
+            # --- EXTRAÇÃO DE TEXTO ---
+            raw_text = page.get_text("text", clip=clip_rect)
             
-            # Converter para Base64
+            # Limpeza do texto (Remove "QUESTÃO 01" e quebras de linha estranhas)
+            clean_text = raw_text.replace('\n', ' ').strip()
+            # Remove o próprio cabeçalho "QUESTÃO XX" do texto, se aparecer no início
+            clean_text = re.sub(r'^QUESTÃO\s+\d+\s*', '', clean_text, flags=re.IGNORECASE).strip()
+
+            # --- EXTRAÇÃO DE ALTERNATIVAS ---
+            alternatives = {}
+            # Regex robusta para capturar (A) Texto... (B) Texto...
+            alt_matches = re.findall(r'\(([A-E])\)\s*([\s\S]*?)(?=\s*\([A-E]\)|$)', clean_text)
+            
+            for letter, content in alt_matches:
+                alternatives[letter] = content.strip()
+
+            # O enunciado é tudo o que vem antes da primeira alternativa (A)
+            statement = clean_text.split('(A)')[0].strip()
+
+            # --- GERAÇÃO DA IMAGEM ---
+            matrix = fitz.Matrix(2, 2) # Zoom 2x
+            pix = page.get_pixmap(matrix=matrix, clip=clip_rect)
             img_bytes = pix.tobytes("png")
             base64_str = base64.b64encode(img_bytes).decode("utf-8")
             base64_final = f"data:image/png;base64,{base64_str}"
 
             questions_data.append({
+                "source": pdf_path,
                 "number": q_num,
                 "title": statement[:150] + "...",
                 "statement": statement, # Resumo para SEO
@@ -136,15 +141,13 @@ def extract_questions_with_images(pdf_path: str, answers: dict) -> list:
                 "alternatives": alternatives,
             })
             
-            print(f"   > Questão {q_num} processada.")
+            print(f"   > Questão {q_num} processada (Altura corte: {int(y_bottom - y_top)}px)")
 
-    # Ordenar pelo número da questão (segurança final)
-    # questions_data.sort(key=lambda x: x['number'])
     return questions_data
 
 def main():
     if not Path(GABARITO_PATH).exists() or not Path(CADERNO_PATH).exists():
-        print("❌ Erro: Arquivos PDF não encontrados na pasta 'pdfs/'.")
+        print("❌ Erro: Arquivos PDF não encontrados.")
         return
 
     answers = extract_answers(GABARITO_PATH)
@@ -153,8 +156,7 @@ def main():
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
-    print(f"\n🎉 Sucesso! {len(data)} questões exportadas para {OUTPUT_FILE}")
-    print("Dica: Use este JSON no seu seed do Prisma.")
+    print(f"\n🎉 Sucesso! {len(data)} questões salvas em {OUTPUT_FILE}")
 
 if __name__ == "__main__":
     main()
